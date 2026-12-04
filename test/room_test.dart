@@ -883,6 +883,35 @@ void main() {
       expect(timeline.events.length, 17);
     });
 
+    test('getTimeline returns its own timeline when calls overlap', () async {
+      final room = Room(id: '!overlap:example.com', client: matrix);
+      // Reading these senders from the database keeps the first call waiting
+      // while the second creates its timeline.
+      for (var i = 0; i < 20; i++) {
+        await matrix.database.storeEventUpdate(
+          room.id,
+          MatrixEvent(
+            type: EventTypes.Message,
+            content: {'msgtype': 'm.text', 'body': 'hi'},
+            senderId: '@user$i:example.com',
+            eventId: 'overlap$i',
+            originServerTs: DateTime.now(),
+          ),
+          EventUpdateType.timeline,
+          matrix,
+        );
+      }
+      void first() {}
+      void second() {}
+
+      final timelines = await Future.wait([
+        room.getTimeline(onUpdate: first),
+        room.getTimeline(onUpdate: second),
+      ]);
+
+      expect(timelines.map((t) => t.onUpdate), [first, second]);
+    });
+
     test('Refresh last event', () async {
       expect(room.lastEvent?.eventId, '12');
       final lastEventUpdate =

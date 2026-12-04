@@ -1697,7 +1697,9 @@ class Room {
       }
     }
 
-    timeline = Timeline(
+    // Returned as a local: another call can replace [Room.timeline] during the
+    // awaits below.
+    final timeline = this.timeline = Timeline(
       room: this,
       chunk: chunk,
       onChange: onChange,
@@ -1746,7 +1748,7 @@ class Room {
       }
     }
 
-    return timeline!;
+    return timeline;
   }
 
   /// Returns all participants for this room. With lazy loading this
