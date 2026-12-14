@@ -253,6 +253,14 @@ class Box<V> {
     return map;
   }
 
+  /// Reads [keys] from the store itself, together, not from this
+  /// instance's cache. Another instance sharing the store, such as another
+  /// browser tab, may have written them since.
+  Future<List<V?>> getAllFresh(List<String> keys) {
+    keys.forEach(_quickAccessCache.remove);
+    return getAll(keys);
+  }
+
   Future<V?> get(String key, [IDBTransaction? txn]) async {
     if (_quickAccessCache.containsKey(key)) return _quickAccessCache[key];
     txn ??= boxCollection._db.transaction(name.toJS, 'readonly');

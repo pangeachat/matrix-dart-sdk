@@ -488,6 +488,22 @@ class MatrixSdkDatabase extends DatabaseApi with DatabaseFileStorage {
         return map;
       });
 
+  /// The stored session (whose it is, its access token and expiry and its
+  /// refresh token) read together from the store itself. Another instance
+  /// sharing the store, such as another browser tab, may have renewed it, or
+  /// signed in again, since this one cached it.
+  Future<Map<String, String?>> getStoredTokens() async {
+    const keys = [
+      'user_id',
+      'device_id',
+      'token',
+      'token_expires_at',
+      'refresh_token',
+    ];
+    final values = await _clientBox.getAllFresh(keys);
+    return {for (var i = 0; i < keys.length; i++) keys[i]: values[i]};
+  }
+
   @override
   Future<Event?> getEventById(String eventId, Room room) async {
     final raw = await _eventsBox.get(TupleKey(room.id, eventId).toString());

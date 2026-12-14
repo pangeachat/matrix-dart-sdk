@@ -36,6 +36,7 @@ import 'package:matrix/msc_extensions/msc_unpublished_custom_refresh_token_lifet
 import 'package:matrix/src/models/timeline_chunk.dart';
 import 'package:matrix/src/utils/cached_stream_controller.dart';
 import 'package:matrix/src/utils/client_init_exception.dart';
+import 'package:matrix/src/utils/cross_instance_lock.dart';
 import 'package:matrix/src/utils/multilock.dart';
 import 'package:matrix/src/utils/run_benchmarked.dart';
 import 'package:matrix/src/utils/run_in_root.dart';
@@ -302,8 +303,24 @@ class Client extends MatrixApi {
   }) async {
     // ignore: deprecated_member_use_from_same_package
     customRefreshTokenLifetime ??= this.customRefreshTokenLifetime;
-    final storedClient = await database.getClient(clientName);
-    final refreshToken = storedClient?.tryGet<String>('refresh_token');
+    // Browser tabs share one store and one session. Two tabs renewing with
+    // the same refresh token make the homeserver delete one tab's tokens, and
+    // that tab then clears the shared store. So renew one tab at a time, and
+    // use a token another tab stored while this one waited. The lock is not
+    // re-entrant: nothing inside may renew again.
+    await runExclusiveAcrossInstances(
+      'matrix-sdk-token-refresh-$clientName',
+      () => _refreshAccessToken(customRefreshTokenLifetime),
+    );
+  }
+
+  Future<void> _refreshAccessToken(Duration? customRefreshTokenLifetime) async {
+    final stored = await _storedTokens();
+    if (_adoptStoredToken(stored, minValidity: const Duration(minutes: 1))) {
+      Logs().i('Using the access token another instance renewed');
+      return;
+    }
+    final refreshToken = stored?['refresh_token'];
     if (refreshToken == null) {
       throw Exception('No refresh token available');
     }
@@ -314,10 +331,21 @@ class Client extends MatrixApi {
       throw Exception('Cannot refresh access token when not logged in');
     }
 
-    final tokenResponse = await refreshWithCustomRefreshTokenLifetime(
-      refreshToken,
-      refreshTokenLifetimeMs: customRefreshTokenLifetime?.inMilliseconds,
-    );
+    final RefreshResponse tokenResponse;
+    try {
+      tokenResponse = await refreshWithCustomRefreshTokenLifetime(
+        refreshToken,
+        refreshTokenLifetimeMs: customRefreshTokenLifetime?.inMilliseconds,
+      );
+    } on MatrixException {
+      // An instance without the lock (an older version, or a browser without
+      // Web Locks) may have renewed with this refresh token meanwhile.
+      if (await _adoptTokenFromOtherInstance()) {
+        Logs().w('Refresh refused; using the session another instance renewed');
+        return;
+      }
+      rethrow;
+    }
 
     accessToken = tokenResponse.accessToken;
     final expiresInMs = tokenResponse.expiresInMs;
@@ -336,6 +364,61 @@ class Client extends MatrixApi {
       prevBatch,
       encryption?.pickledOlmAccount,
     );
+  }
+
+  /// The stored tokens, read past this instance's cache where the database
+  /// can, since another instance sharing the store may have renewed them.
+  Future<Map<String, String?>?> _storedTokens() async {
+    final database = this.database;
+    if (database is MatrixSdkDatabase) return database.getStoredTokens();
+    final stored = await database.getClient(clientName);
+    if (stored == null) return null;
+    return {
+      'user_id': stored.tryGet<String>('user_id'),
+      'device_id': stored.tryGet<String>('device_id'),
+      'token': stored.tryGet<String>('token'),
+      'token_expires_at': stored.tryGet<String>('token_expires_at'),
+      'refresh_token': stored.tryGet<String>('refresh_token'),
+    };
+  }
+
+  /// Takes the stored access token when another instance sharing the store
+  /// renewed this same session, so it differs from this instance's, and it
+  /// stays valid for at least [minValidity]. Returns whether it did.
+  ///
+  /// A token stored for another account or device is a new sign-in in
+  /// another tab, not a renewal of this session, and is never taken.
+  bool _adoptStoredToken(
+    Map<String, String?>? stored, {
+    Duration minValidity = Duration.zero,
+  }) {
+    final token = stored?['token'];
+    if (token == null || token == accessToken) return false;
+    if (stored?['user_id'] != userID || stored?['device_id'] != deviceID) {
+      return false;
+    }
+    final expiresAtMs = int.tryParse(stored?['token_expires_at'] ?? '');
+    final expiresAt = expiresAtMs == null
+        ? null
+        : DateTime.fromMillisecondsSinceEpoch(expiresAtMs);
+    if (expiresAt != null &&
+        expiresAt.difference(DateTime.now()) < minValidity) {
+      return false;
+    }
+    accessToken = token;
+    _accessTokenExpiresAt = expiresAt;
+    return true;
+  }
+
+  /// After the homeserver refused this instance's token: takes the token
+  /// another instance sharing the store holds instead, if there is one.
+  Future<bool> _adoptTokenFromOtherInstance() async {
+    try {
+      return _adoptStoredToken(await _storedTokens());
+    } catch (e, s) {
+      Logs().w('Could not read the stored session', e, s);
+      return false;
+    }
   }
 
   /// The required name for this client.
@@ -2371,6 +2454,14 @@ class Client extends MatrixApi {
         await onSoftLogout(this);
         onLoginStateChanged.add(LoginState.loggedIn);
       } on MatrixException catch (e, s) {
+        // Another instance sharing the store may have renewed the session
+        // with this refresh token. Signing out would end that session too.
+        if (await _adoptTokenFromOtherInstance()) {
+          Logs()
+              .w('Refresh refused; using the session another instance renewed');
+          onLoginStateChanged.add(LoginState.loggedIn);
+          return;
+        }
         // The homeserver rejected the refresh: the session is gone.
         Logs().w('Unable to refresh session after soft logout', e, s);
         await logout();
@@ -2520,6 +2611,10 @@ class Client extends MatrixApi {
             'The user has been soft logged out! Calling client.onSoftLogout() if present.',
           );
           await _handleSoftLogout();
+        } else if (await _adoptTokenFromOtherInstance()) {
+          // Another instance sharing the store renewed the session, and the
+          // homeserver deleted this instance's tokens in doing so.
+          Logs().w('Access token replaced by another instance; using it');
         } else {
           Logs().w('The user has been logged out!');
           await clear();
