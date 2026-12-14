@@ -172,6 +172,14 @@ class Box<V> {
     );
   }
 
+  /// Reads [key] from the store itself, not from this instance's cache.
+  /// Another instance sharing the store, such as another browser tab, may
+  /// have written it since.
+  Future<V?> getFresh(String key) {
+    _quickAccessCache.remove(key);
+    return get(key);
+  }
+
   Future<V?> get(String key, [Transaction? txn]) async {
     if (_quickAccessCache.containsKey(key)) return _quickAccessCache[key];
 
