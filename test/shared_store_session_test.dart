@@ -125,6 +125,59 @@ void main() {
     await b.dispose(closeDatabase: true);
   });
 
+  Future<void> storeSession(
+    Client writer, {
+    required String token,
+    required String deviceId,
+    Duration validFor = const Duration(minutes: 5),
+  }) =>
+      writer.database.updateClient(
+        writer.homeserver.toString(),
+        token,
+        DateTime.now().add(validFor),
+        'refresh_$token',
+        writer.userID!,
+        deviceId,
+        writer.deviceName,
+        writer.prevBatch,
+        null,
+      );
+
+  test(
+      'a sync refused for an unknown token does not take the token of a '
+      'new sign-in on another device', () async {
+    final (a, _) = await instance();
+    final (b, bApi) = await instance();
+    // Tab A signed out and in again, as a new device.
+    await storeSession(a, token: 'other_device_token', deviceId: 'OTHERDEV');
+    bApi.unknownTokenOnSync = true;
+
+    await b.oneShotSync();
+
+    expect(b.accessToken, isNot('other_device_token'));
+    expect(b.isLogged(), false);
+    await a.dispose(closeDatabase: true);
+    await b.dispose(closeDatabase: true);
+  });
+
+  test('a renewal does not take a stored token about to expire', () async {
+    final (a, _) = await instance();
+    final (b, bApi) = await instance();
+    await storeSession(
+      a,
+      token: 'nearly_expired',
+      deviceId: 'GHTYAJCE',
+      validFor: const Duration(seconds: 10),
+    );
+
+    await b.refreshAccessToken();
+
+    expect(bApi.refreshes, 1);
+    expect(b.accessToken, 'a_new_token');
+    await a.dispose(closeDatabase: true);
+    await b.dispose(closeDatabase: true);
+  });
+
   test('a sync refused for an unknown token with no newer session signs out',
       () async {
     final (b, bApi) = await instance();

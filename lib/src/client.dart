@@ -306,7 +306,8 @@ class Client extends MatrixApi {
     // Browser tabs share one store and one session. Two tabs renewing with
     // the same refresh token make the homeserver delete one tab's tokens, and
     // that tab then clears the shared store. So renew one tab at a time, and
-    // use a token another tab stored while this one waited.
+    // use a token another tab stored while this one waited. The lock is not
+    // re-entrant: nothing inside may renew again.
     await runExclusiveAcrossInstances(
       'matrix-sdk-token-refresh-$clientName',
       () => _refreshAccessToken(customRefreshTokenLifetime),
@@ -373,6 +374,8 @@ class Client extends MatrixApi {
     final stored = await database.getClient(clientName);
     if (stored == null) return null;
     return {
+      'user_id': stored.tryGet<String>('user_id'),
+      'device_id': stored.tryGet<String>('device_id'),
       'token': stored.tryGet<String>('token'),
       'token_expires_at': stored.tryGet<String>('token_expires_at'),
       'refresh_token': stored.tryGet<String>('refresh_token'),
@@ -380,14 +383,20 @@ class Client extends MatrixApi {
   }
 
   /// Takes the stored access token when another instance sharing the store
-  /// renewed the session, so it differs from this instance's, and it stays
-  /// valid for at least [minValidity]. Returns whether it did.
+  /// renewed this same session, so it differs from this instance's, and it
+  /// stays valid for at least [minValidity]. Returns whether it did.
+  ///
+  /// A token stored for another account or device is a new sign-in in
+  /// another tab, not a renewal of this session, and is never taken.
   bool _adoptStoredToken(
     Map<String, String?>? stored, {
     Duration minValidity = Duration.zero,
   }) {
     final token = stored?['token'];
     if (token == null || token == accessToken) return false;
+    if (stored?['user_id'] != userID || stored?['device_id'] != deviceID) {
+      return false;
+    }
     final expiresAtMs = int.tryParse(stored?['token_expires_at'] ?? '');
     final expiresAt = expiresAtMs == null
         ? null
