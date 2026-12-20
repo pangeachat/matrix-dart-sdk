@@ -72,7 +72,13 @@ mixin DatabaseFileStorage {
       final stat = await file.stat();
       if (DateTime.now().difference(stat.modified) > deleteFilesAfterDuration) {
         Logs().v('Delete old file', file.path);
-        await file.delete();
+        try {
+          await file.delete();
+        } on PathNotFoundException {
+          // Another store sharing this folder, or the file's own owner,
+          // removed it after the listing. It is gone, which is the goal.
+          continue;
+        }
       }
     }
   }
