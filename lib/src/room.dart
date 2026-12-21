@@ -79,6 +79,13 @@ class Room {
   /// List of transaction IDs of events that are currently queued to be sent
   final sendingQueueEventsByTxId = <String>[];
 
+  /// Pangea: the error that made the last [sendEvent] in this room give up,
+  /// with that send's transaction id. [sendEvent] returns null without the
+  /// cause for most failures; a caller reads this with the txid it passed to
+  /// report why. Sends in a room run one at a time, so it is still this
+  /// send's failure when the caller reads it.
+  ({String txid, Object error})? lastSendEventFailure;
+
   Timer? _clearTypingIndicatorTimer;
 
   Map<String, dynamic> toJson() => {
@@ -1279,6 +1286,7 @@ class Room {
             e is EventTooLarge ||
             DateTime.now().isAfter(timeoutDate)) {
           Logs().w('Problem while sending message', e, s);
+          lastSendEventFailure = (txid: messageID, error: e);
           syncUpdate.rooms!.join!.values.first.timeline!.events!.first
               .unsigned![messageSendingStatusKey] = EventStatus.error.intValue;
           if (displayPendingEvent) await _handleFakeSync(syncUpdate);
