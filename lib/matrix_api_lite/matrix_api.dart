@@ -53,7 +53,16 @@ class MatrixApi extends Api {
         throw MatrixException.fromJson(resp);
       }
     }
-    super.unexpectedResponse(response, body);
+    // Pangea: name the status and content type, so a report can tell a 502
+    // proxy page from a homeserver error. Nothing from the body, which can
+    // hold user data. The message keeps its old prefix for callers that
+    // match on it.
+    final contentType =
+        response.headers['content-type']?.split(';').first.trim();
+    throw Exception(
+      'http error response (status ${response.statusCode}, '
+      'content-type ${contentType == null || contentType.isEmpty ? 'none' : contentType})',
+    );
   }
 
   @override
