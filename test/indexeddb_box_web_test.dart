@@ -195,6 +195,24 @@ void main() {
       expect(await box.getAllKeys(), ['fluffy']);
     });
 
+    test(
+        'a transaction the browser refuses to start leaves no write of '
+        'its own to read', () async {
+      final box = collection.openBox<Map>('cats');
+      aborting = false;
+      await box.put('fluffy', {'name': 'Fluffy'});
+
+      await expectLater(
+        collection.transaction(
+          () => box.put('fluffy', {'name': 'Renamed'}),
+          boxNames: ['no such box'],
+        ),
+        throwsA(anything),
+      );
+
+      expect(await box.get('fluffy'), {'name': 'Fluffy'});
+    });
+
     test('an action that throws stores nothing, and later writes are stored',
         () async {
       final box = collection.openBox<Map>('cats');
