@@ -71,7 +71,20 @@ class BoxCollection with ZoneTransactionMixin {
     if (!boxNames.contains(name)) {
       throw ('Box with name $name is not in the known box names of this collection.');
     }
-    return Box<V>(name, this);
+    final box = Box<V>(name, this);
+    _openedBoxes.add(box);
+    return box;
+  }
+
+  final List<Box<Object?>> _openedBoxes = [];
+
+  /// A box caches a write made inside a transaction before the transaction is
+  /// committed. When it is not committed, the caches hold values the store
+  /// does not, and the next write would build on them.
+  void _forgetUncommittedWrites() {
+    for (final box in _openedBoxes) {
+      box.clearQuickAccessCache();
+    }
   }
 
   List<Future<void> Function(IDBTransaction txn)>? _txnCache;
@@ -82,45 +95,79 @@ class BoxCollection with ZoneTransactionMixin {
     bool readOnly = false,
   }) =>
       zoneTransaction(() async {
-        final txnCache = _txnCache = [];
-        await action();
-        final cache =
-            List<Future<void> Function(IDBTransaction txn)>.from(txnCache);
-        _txnCache = null;
-        if (cache.isEmpty) return;
-
-        final transactionCompleter = Completer<void>();
-        final txn = _db.transaction(
-          boxNames?.jsify() ?? _db.objectStoreNames,
-          readOnly ? 'readonly' : 'readwrite',
-        );
-        for (final fun in cache) {
-          // The IDB methods return a Future in Dart but must not be awaited in
-          // order to have an actual transaction. They must only be performed and
-          // then the transaction object must call `txn.completed;` which then
-          // returns the actual future.
-          // https://developer.mozilla.org/en-US/docs/Web/API/IDBTransaction
-          unawaited(fun(txn));
+        try {
+          await _runTransaction(action, boxNames, readOnly);
+        } catch (_) {
+          // Whether the action threw, the browser refused to start the
+          // transaction or it did not commit. Before the lock is released,
+          // so the next transaction does not build on them.
+          _forgetUncommittedWrites();
+          rethrow;
         }
-
-        txn.onerror = (Event event) {
-          // Every failed request's error event bubbles up to the transaction,
-          // so an aborted transaction calls this once per pending request.
-          if (transactionCompleter.isCompleted) return;
-          Logs().e(
-            '[IndexedDBBox] [transaction] Error - ${txn.error?.toString()}',
-          );
-          transactionCompleter.completeError(
-            'Transaction not completed due to an error - ${txn.error?.toString()}'
-                .toJS,
-          );
-        }.toJS;
-
-        txn.oncomplete = (Event event) {
-          transactionCompleter.complete();
-        }.toJS;
-        return transactionCompleter.future;
       });
+
+  Future<void> _runTransaction(
+    Future<void> Function() action,
+    List<String>? boxNames,
+    bool readOnly,
+  ) async {
+    final txnCache = _txnCache = [];
+    try {
+      await action();
+    } finally {
+      // Also when the action throws: left set, every later write outside
+      // a transaction would be collected here and never stored.
+      _txnCache = null;
+    }
+    final cache =
+        List<Future<void> Function(IDBTransaction txn)>.from(txnCache);
+    if (cache.isEmpty) return;
+
+    final transactionCompleter = Completer<void>();
+    final txn = _db.transaction(
+      boxNames?.jsify() ?? _db.objectStoreNames,
+      readOnly ? 'readonly' : 'readwrite',
+    );
+    for (final fun in cache) {
+      // The IDB methods return a Future in Dart but must not be awaited in
+      // order to have an actual transaction. They must only be performed and
+      // then the transaction object must call `txn.completed;` which then
+      // returns the actual future.
+      // https://developer.mozilla.org/en-US/docs/Web/API/IDBTransaction
+      unawaited(fun(txn));
+    }
+
+    txn.onerror = (Event event) {
+      // Every failed request's error event bubbles up to the transaction,
+      // so an aborted transaction calls this once per pending request.
+      if (transactionCompleter.isCompleted) return;
+      Logs().e(
+        '[IndexedDBBox] [transaction] Error - ${txn.error?.toString()}',
+      );
+      transactionCompleter.completeError(
+        'Transaction not completed due to an error - ${txn.error?.toString()}'
+            .toJS,
+      );
+    }.toJS;
+
+    txn.onabort = (Event event) {
+      // The only event of a transaction the browser aborts after every
+      // request in it succeeded, as when the commit would pass the
+      // storage quota. A failed request has already reported above.
+      if (transactionCompleter.isCompleted) return;
+      Logs().e(
+        '[IndexedDBBox] [transaction] Aborted - ${txn.error?.toString()}',
+      );
+      transactionCompleter.completeError(
+        'Transaction aborted - ${txn.error?.toString()}'.toJS,
+      );
+    }.toJS;
+
+    txn.oncomplete = (Event event) {
+      transactionCompleter.complete();
+    }.toJS;
+    await transactionCompleter.future;
+  }
 
   Future<void> clear() async {
     final transactionCompleter = Completer();
@@ -149,6 +196,14 @@ class BoxCollection with ZoneTransactionMixin {
       transactionCompleter.completeError(
         'DB clear transaction not completed due to an error - ${txn.error?.toString()}'
             .toJS,
+      );
+    }.toJS;
+    txn.onabort = (Event event) {
+      // See [transaction]: an abort with no failed request fires only this.
+      if (transactionCompleter.isCompleted) return;
+      Logs().e('[IndexedDBBox] [clear] Aborted - ${txn.error?.toString()}');
+      transactionCompleter.completeError(
+        'DB clear transaction aborted - ${txn.error?.toString()}'.toJS,
       );
     }.toJS;
     txn.oncomplete = (Event event) {
