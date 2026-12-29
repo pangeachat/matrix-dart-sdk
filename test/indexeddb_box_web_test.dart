@@ -100,4 +100,73 @@ void main() {
       await expectRejectedOnce(collection.clear);
     });
   });
+
+  /// A browser can abort a transaction after every request in it succeeded:
+  /// Chrome does when the commit would pass the storage quota. No request
+  /// fails then, so no error event fires, only the transaction's abort.
+  group('IndexedDB abort with no failed request', () {
+    const boxNames = {'cats', 'dogs'};
+    late BoxCollection collection;
+
+    setUp(() async {
+      final dbName =
+          'indexeddb_box_abort_test_${DateTime.now().microsecondsSinceEpoch}';
+      late IDBOpenDBRequest openRequest;
+      final factory = <String, Object>{}.jsify()! as JSObject;
+      factory.setProperty(
+        'open'.toJS,
+        ((String name, int version) {
+          return openRequest = window.indexedDB.open(name, version);
+        }).toJS,
+      );
+      collection = await BoxCollection.open(
+        dbName,
+        boxNames,
+        idbFactory: factory as IDBFactory,
+      );
+
+      // Abort each transaction once its requests are all answered: a read
+      // queued after them succeeds last, and its handler aborts.
+      final db = openRequest.result! as IDBDatabase;
+      final transaction = db.getProperty<JSFunction>('transaction'.toJS);
+      db.setProperty(
+        'transaction'.toJS,
+        ((JSAny? stores, JSAny? mode) {
+          final txn =
+              transaction.callAsFunction(db, stores, mode)! as IDBTransaction;
+          scheduleMicrotask(() {
+            final last = txn.objectStore('cats').count();
+            last.onsuccess = ((Event _) => txn.abort()).toJS;
+          });
+          return txn;
+        }).toJS,
+      );
+      addTearDown(() => collection.deleteDatabase(dbName));
+    });
+
+    test('a transaction ends with an error, and the next one can run',
+        () async {
+      final box = collection.openBox<Map>('cats');
+      await expectLater(
+        collection.transaction(() async {
+          await box.put('fluffy', {'name': 'Fluffy'});
+          await box.put('loki', {'name': 'Loki'});
+        }).timeout(const Duration(seconds: 5)),
+        throwsA(isNot(isA<TimeoutException>())),
+      );
+      await expectLater(
+        collection.transaction(() async {
+          await box.put('fluffy', {'name': 'Fluffy'});
+        }).timeout(const Duration(seconds: 5)),
+        throwsA(isNot(isA<TimeoutException>())),
+      );
+    });
+
+    test('a clear ends with an error', () async {
+      await expectLater(
+        collection.clear().timeout(const Duration(seconds: 5)),
+        throwsA(isNot(isA<TimeoutException>())),
+      );
+    });
+  });
 }

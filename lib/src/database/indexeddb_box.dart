@@ -116,6 +116,19 @@ class BoxCollection with ZoneTransactionMixin {
           );
         }.toJS;
 
+        txn.onabort = (Event event) {
+          // The only event of a transaction the browser aborts after every
+          // request in it succeeded, as when the commit would pass the
+          // storage quota. A failed request has already reported above.
+          if (transactionCompleter.isCompleted) return;
+          Logs().e(
+            '[IndexedDBBox] [transaction] Aborted - ${txn.error?.toString()}',
+          );
+          transactionCompleter.completeError(
+            'Transaction aborted - ${txn.error?.toString()}'.toJS,
+          );
+        }.toJS;
+
         txn.oncomplete = (Event event) {
           transactionCompleter.complete();
         }.toJS;
@@ -149,6 +162,14 @@ class BoxCollection with ZoneTransactionMixin {
       transactionCompleter.completeError(
         'DB clear transaction not completed due to an error - ${txn.error?.toString()}'
             .toJS,
+      );
+    }.toJS;
+    txn.onabort = (Event event) {
+      // See [transaction]: an abort with no failed request fires only this.
+      if (transactionCompleter.isCompleted) return;
+      Logs().e('[IndexedDBBox] [clear] Aborted - ${txn.error?.toString()}');
+      transactionCompleter.completeError(
+        'DB clear transaction aborted - ${txn.error?.toString()}'.toJS,
       );
     }.toJS;
     txn.oncomplete = (Event event) {
