@@ -107,8 +107,10 @@ void main() {
   group('IndexedDB abort with no failed request', () {
     const boxNames = {'cats', 'dogs'};
     late BoxCollection collection;
+    late bool aborting;
 
     setUp(() async {
+      aborting = true;
       final dbName =
           'indexeddb_box_abort_test_${DateTime.now().microsecondsSinceEpoch}';
       late IDBOpenDBRequest openRequest;
@@ -134,6 +136,7 @@ void main() {
         ((JSAny? stores, JSAny? mode) {
           final txn =
               transaction.callAsFunction(db, stores, mode)! as IDBTransaction;
+          if (!aborting) return txn;
           scheduleMicrotask(() {
             final last = txn.objectStore('cats').count();
             last.onsuccess = ((Event _) => txn.abort()).toJS;
@@ -167,6 +170,47 @@ void main() {
         collection.clear().timeout(const Duration(seconds: 5)),
         throwsA(isNot(isA<TimeoutException>())),
       );
+    });
+
+    test(
+        'a read after it gives what the store holds, not what the '
+        'transaction wrote', () async {
+      final box = collection.openBox<Map>('cats');
+      aborting = false;
+      await box.put('fluffy', {'name': 'Fluffy'});
+      aborting = true;
+
+      await expectLater(
+        collection.transaction(() async {
+          await box.put('fluffy', {'name': 'Renamed'});
+          await box.put('loki', {'name': 'Loki'});
+          await box.delete('fluffy');
+        }).timeout(const Duration(seconds: 5)),
+        throwsA(isNot(isA<TimeoutException>())),
+      );
+
+      aborting = false;
+      expect(await box.get('fluffy'), {'name': 'Fluffy'});
+      expect(await box.get('loki'), isNull);
+      expect(await box.getAllKeys(), ['fluffy']);
+    });
+
+    test('an action that throws stores nothing, and later writes are stored',
+        () async {
+      final box = collection.openBox<Map>('cats');
+      aborting = false;
+      await expectLater(
+        collection.transaction(() async {
+          await box.put('fluffy', {'name': 'Fluffy'});
+          throw StateError('stopped');
+        }),
+        throwsStateError,
+      );
+      expect(await box.get('fluffy'), isNull);
+
+      await box.put('loki', {'name': 'Loki'});
+      box.clearQuickAccessCache();
+      expect(await box.get('loki'), {'name': 'Loki'});
     });
   });
 }

@@ -71,7 +71,20 @@ class BoxCollection with ZoneTransactionMixin {
     if (!boxNames.contains(name)) {
       throw ('Box with name $name is not in the known box names of this collection.');
     }
-    return Box<V>(name, this);
+    final box = Box<V>(name, this);
+    _openedBoxes.add(box);
+    return box;
+  }
+
+  final List<Box<Object?>> _openedBoxes = [];
+
+  /// A box caches a write made inside a transaction before the transaction is
+  /// committed. When it is not committed, the caches hold values the store
+  /// does not, and the next write would build on them.
+  void _forgetUncommittedWrites() {
+    for (final box in _openedBoxes) {
+      box.clearQuickAccessCache();
+    }
   }
 
   List<Future<void> Function(IDBTransaction txn)>? _txnCache;
@@ -83,10 +96,18 @@ class BoxCollection with ZoneTransactionMixin {
   }) =>
       zoneTransaction(() async {
         final txnCache = _txnCache = [];
-        await action();
+        try {
+          await action();
+        } catch (_) {
+          _forgetUncommittedWrites();
+          rethrow;
+        } finally {
+          // Also when the action throws: left set, every later write outside
+          // a transaction would be collected here and never stored.
+          _txnCache = null;
+        }
         final cache =
             List<Future<void> Function(IDBTransaction txn)>.from(txnCache);
-        _txnCache = null;
         if (cache.isEmpty) return;
 
         final transactionCompleter = Completer<void>();
@@ -132,7 +153,13 @@ class BoxCollection with ZoneTransactionMixin {
         txn.oncomplete = (Event event) {
           transactionCompleter.complete();
         }.toJS;
-        return transactionCompleter.future;
+        try {
+          await transactionCompleter.future;
+        } catch (_) {
+          // Before the lock is released, so no caller sees them.
+          _forgetUncommittedWrites();
+          rethrow;
+        }
       });
 
   Future<void> clear() async {
